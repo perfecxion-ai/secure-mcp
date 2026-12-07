@@ -14,6 +14,10 @@ export interface AuditEvent {
   readonly tool: string;
   readonly outcome: string;
   readonly durationMs: number;
+  readonly stage?:
+    'policy' | 'input' | 'capacity' | 'validation' | 'admission' | 'handler' | 'output';
+  readonly inputBytes?: number;
+  readonly outputBytes?: number;
   readonly kind?: 'tool' | 'http' | 'protocol';
   readonly endpoint?: 'mcp' | 'metrics' | 'health' | 'metadata' | 'other';
   readonly method?: 'GET' | 'POST' | 'DELETE' | 'OPTIONS' | 'other';
@@ -223,7 +227,7 @@ export class AuditedMcpServer extends McpServer {
 }
 export async function record(
   sink: AuditSink,
-  context: ReturnType<typeof auditContext>,
+  context: Omit<AuditEvent, 'schema' | 'time' | 'outcome' | 'durationMs'>,
   outcome: string,
   start: number,
 ): Promise<void> {

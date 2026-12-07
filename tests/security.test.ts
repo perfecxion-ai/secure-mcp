@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { symlink, writeFile, mkdtemp, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { symlink, writeFile, mkdtemp, rm, readFile, readdir, lstat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { z } from 'zod';
 import { Writable } from 'node:stream';
 import { jsonAuditSink } from '../src/audit.js';
@@ -39,6 +41,14 @@ test('document read preserves text and emits safe structured evidence', async (t
     ['allowed', 'success'],
   );
   assert.equal(events[0]?.requestId, events[1]?.requestId);
+  const inputBytes = Buffer.byteLength(JSON.stringify({ path: 'note.txt' }));
+  assert.deepEqual(
+    events.map((event) => [event.stage, event.inputBytes, event.outputBytes]),
+    [
+      ['admission', inputBytes, undefined],
+      ['output', inputBytes, Buffer.byteLength(JSON.stringify(result))],
+    ],
+  );
   const serialized = JSON.stringify(events);
   assert.ok(!serialized.includes('note.txt') && !serialized.includes('<script>'));
   assert.match(events[0]!.actor, /^[a-f0-9]{64}$/);
@@ -46,6 +56,33 @@ test('document read preserves text and emits safe structured evidence', async (t
     text(await runtime.invoke(principal, 'documents_read', { path: 'nested/note.txt' })),
     'Nested document',
   );
+});
+
+test('document reads preserve writable workspace files and directory entries', async (t) => {
+  const { runtime, workspace, principal } = await fixture(t);
+  async function snapshot() {
+    const paths = ['', ...(await readdir(workspace, { recursive: true })).sort()];
+    return Promise.all(
+      paths.map(async (path) => {
+        const target = join(workspace, path);
+        const metadata = await lstat(target, { bigint: true });
+        const { ino, mode, ctimeNs } = metadata;
+        const content = metadata.isFile() ? await readFile(target) : undefined;
+        return { path, ino, mode, ctimeNs, content };
+      }),
+    );
+  }
+  const before = await snapshot();
+  assert.equal(
+    text(await runtime.invoke(principal, 'documents_read', { path: 'nested/note.txt' })),
+    'Nested document',
+  );
+  assert.deepEqual(await snapshot(), before);
+  assert.equal(
+    text(await runtime.invoke(principal, 'documents_read', { path: 'missing.txt' })),
+    'not_found',
+  );
+  assert.deepEqual(await snapshot(), before);
 });
 
 test('traversal, hidden paths, and symlink escape cannot read outside the workspace', async (t) => {
@@ -86,6 +123,29 @@ test('input schema denies missing fields and identity injection', async (t) => {
   }
 });
 
+test('tool audit records distinguish policy, schema and handler rejections without recording inputs', async (t) => {
+  const { runtime, principal, events } = await fixture(t);
+  const path = '.private-sentinel';
+  await runtime.invoke({ ...principal, scopes: [] }, 'documents_read', { path });
+  await runtime.invoke(principal, 'documents_read', { extra: path });
+  await runtime.invoke(principal, 'documents_read', { path });
+  assert.deepEqual(
+    events.map((e) => [e.outcome, e.stage, e.inputBytes, e.outputBytes]),
+    [
+      ['denied', 'policy', undefined, undefined],
+      [
+        'invalid_input',
+        'validation',
+        Buffer.byteLength(JSON.stringify({ extra: path })),
+        undefined,
+      ],
+      ['allowed', 'admission', Buffer.byteLength(JSON.stringify({ path })), undefined],
+      ['denied', 'handler', Buffer.byteLength(JSON.stringify({ path })), undefined],
+    ],
+  );
+  assert.ok(!JSON.stringify(events).includes(path));
+});
+
 test('tool discovery and invocation agree on scopes, allowlist, and expiry', async (t) => {
   const { runtime, principal } = await fixture(t, { config: { allowedTools: ['documents_read'] } });
   const denied = { ...principal, subject: 'bob', scopes: ['policy:read'] };
@@ -106,7 +166,9 @@ test('tool discovery and invocation agree on scopes, allowlist, and expiry', asy
 });
 
 test('all scopes are required and read-only mode prevents mutation', async (t) => {
-  let ran = false;
+  const directory = await mkdtemp(join(tmpdir(), 'secure-mcp-child-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const marker = join(directory, 'child.json');
   const tool = defineTool({
     name: 'mutate',
     description: 'fixture',
@@ -114,7 +176,15 @@ test('all scopes are required and read-only mode prevents mutation', async (t) =
     readOnly: false,
     inputSchema: z.strictObject({}),
     async invoke() {
-      ran = true;
+      await promisify(execFile)(
+        process.execPath,
+        [
+          '-e',
+          "require('node:fs').writeFileSync(process.argv[1], JSON.stringify([process.pid, process.ppid]), {flag: 'wx'})",
+          marker,
+        ],
+        { timeout: 5000 },
+      );
       return textResult('ok');
     },
   });
@@ -123,19 +193,22 @@ test('all scopes are required and read-only mode prevents mutation', async (t) =
     config: { allowedTools: ['mutate'], localScopes: ['a', 'b'] },
   });
   assert.deepEqual(runtime.visibleTools(principal), []);
-  assert.equal(text(await runtime.invoke(principal, 'mutate', {})), 'denied');
+  const readOnly = await runtime.invoke(principal, 'mutate', {});
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+  assert.equal(text(readOnly), 'denied');
   const writable = await SecureRuntime.create({
     tools: [tool],
     config: { allowedTools: ['mutate'], readOnly: false },
     audit: () => {},
   });
   t.after(() => writable.close());
-  assert.equal(
-    text(await writable.invoke({ ...principal, scopes: ['a'] }, 'mutate', {})),
-    'denied',
-  );
-  assert.equal(ran, false);
+  const missingScope = await writable.invoke({ ...principal, scopes: ['a'] }, 'mutate', {});
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+  assert.equal(text(missingScope), 'denied');
   assert.equal(text(await writable.invoke(principal, 'mutate', {})), 'ok');
+  const [pid, parent] = JSON.parse(await readFile(marker, 'utf8'));
+  assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
+  assert.equal(parent, process.pid);
 });
 
 test('large files and binary files return bounded safe errors', async (t) => {
