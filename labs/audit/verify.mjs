@@ -46,6 +46,9 @@ try {
   await stop('SIGKILL');
   let lines = (await readFile(journal, 'utf8')).trim().split('\n').map(JSON.parse);
   assert.equal(lines.length, total * 2);
+  assert.ok(lines.every((event) => event.inputBytes === 2));
+  assert.equal(lines.filter((event) => event.stage === 'admission' && event.outcome === 'allowed' && event.outputBytes === undefined).length, total);
+  assert.equal(lines.filter((event) => event.stage === 'output' && event.outcome === 'success' && event.outputBytes > 0).length, total);
   assert.ok(!JSON.stringify(lines).includes('sentinel'));
   report.checks.push('400 calls acknowledged after file sync and retained across collector kill');
   await start();

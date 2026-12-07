@@ -13,7 +13,7 @@ import {
   jsonAuditSink,
   record,
 } from './audit.js';
-import type { AuditSink } from './audit.js';
+import type { AuditEvent, AuditSink } from './audit.js';
 import { socketAuditSink } from './collector.js';
 import { ExecutionController } from './execution.js';
 import { failureCode, RuntimeFailure } from './errors.js';
@@ -191,14 +191,22 @@ export class SecureRuntime {
       kind: 'tool' as const,
     };
     const start = performance.now();
+    let stage: NonNullable<AuditEvent['stage']> = 'policy';
+    const sizes: { inputBytes?: number; outputBytes?: number } = {};
+    const writeOutcome = (outcome: string) =>
+      record((entry) => this.audit.write(entry), { ...event, stage, ...sizes }, outcome, start);
     let outcome = 'internal';
     try {
       if (!tool || !mayInvoke(this.config, principal, tool)) throw new RuntimeFailure('denied');
+      stage = 'input';
       if (!withinInputElementLimit(args, this.config.limits.maxInputElements))
         throw new RuntimeFailure('invalid_input');
-      if (Buffer.byteLength(JSON.stringify(args)) > this.config.limits.maxInputBytes)
+      sizes.inputBytes = Buffer.byteLength(JSON.stringify(args));
+      if (sizes.inputBytes > this.config.limits.maxInputBytes)
         throw new RuntimeFailure('invalid_input');
+      stage = 'capacity';
       const result = await this.execution.run(async (boundedSignal) => {
+        stage = 'validation';
         let parsed: z.ZodSafeParseResult<Record<string, unknown>>;
         try {
           parsed = await tool.inputSchema.safeParseAsync(args);
@@ -207,18 +215,17 @@ export class SecureRuntime {
         }
         boundedSignal.throwIfAborted();
         if (!parsed.success) throw new RuntimeFailure('invalid_input');
-        await record((event) => this.audit.write(event), event, 'allowed', start);
+        stage = 'admission';
+        await writeOutcome('allowed');
         boundedSignal.throwIfAborted();
+        stage = 'handler';
         const value = await tool.invoke(parsed.data, { principal, signal: boundedSignal });
         boundedSignal.throwIfAborted();
-        if (Buffer.byteLength(JSON.stringify(value)) > this.config.limits.maxOutputBytes)
+        stage = 'output';
+        sizes.outputBytes = Buffer.byteLength(JSON.stringify(value));
+        if (sizes.outputBytes > this.config.limits.maxOutputBytes)
           throw new RuntimeFailure('output_too_large');
-        await record(
-          (event) => this.audit.write(event),
-          event,
-          value.isError ? 'tool_error' : 'success',
-          start,
-        );
+        await writeOutcome(value.isError ? 'tool_error' : 'success');
         if (request) request.toolOutcomeRecorded = true;
         return value;
       }, signal);
@@ -228,7 +235,7 @@ export class SecureRuntime {
       outcome = failureCode(error);
       if (outcome !== 'audit_unavailable') {
         try {
-          await record((event) => this.audit.write(event), event, outcome, start);
+          await writeOutcome(outcome);
           if (request) request.toolOutcomeRecorded = true;
         } catch (auditError) {
           outcome = failureCode(auditError);
